@@ -4546,13 +4546,55 @@ fn live_request_image_sets(
     body: &MessagesRequest,
     has_checkpoint: bool,
 ) -> (Vec<CursorSelectedImage>, Vec<CursorSelectedImage>) {
-    let images = request::cursor_selected_images_for_continuation(body, has_checkpoint);
+    let images = capped_replay_images(
+        request::cursor_selected_images_for_continuation(body, has_checkpoint),
+        body,
+        has_checkpoint,
+    );
     let reset_retry_images = if has_checkpoint {
-        request::cursor_selected_images_for_continuation(body, false)
+        capped_replay_images(
+            request::cursor_selected_images_for_continuation(body, false),
+            body,
+            false,
+        )
     } else {
         images.clone()
     };
     (images, reset_retry_images)
+}
+
+/// Keep a full-history image replay inside the upstream payload budget.
+///
+/// Only the replay path is bounded. A checkpoint-backed request already sends
+/// nothing but the current turn, so it is handed through untouched — trimming
+/// it would desync the images from the conversation state Cursor holds.
+fn capped_replay_images(
+    images: Vec<CursorSelectedImage>,
+    body: &MessagesRequest,
+    has_checkpoint: bool,
+) -> Vec<CursorSelectedImage> {
+    if has_checkpoint {
+        return images;
+    }
+    let must_keep_tail = request::cursor_selected_images(body).len();
+    let (kept, dropped_count, dropped_bytes) =
+        request::cap_replay_image_bytes(images, must_keep_tail, request::max_replay_image_bytes());
+    if dropped_count > 0 {
+        create_logger("cursor").warn(
+            "replay_images_trimmed",
+            Some(serde_json::Map::from_iter([
+                ("dropped".into(), serde_json::json!(dropped_count)),
+                ("droppedBytes".into(), serde_json::json!(dropped_bytes)),
+                ("kept".into(), serde_json::json!(kept.len())),
+                ("currentTurn".into(), serde_json::json!(must_keep_tail)),
+                (
+                    "budget".into(),
+                    serde_json::json!(request::max_replay_image_bytes()),
+                ),
+            ])),
+        );
+    }
+    kept
 }
 
 /// Select image metadata for a one-shot KV conversation rotation.
@@ -14111,6 +14153,73 @@ mod tests {
         assert_ne!(nested_after.conversation_id, Some(nested_before));
         assert!(!nested_after.has_checkpoint);
         conversation::reset_for_test();
+    }
+
+    #[test]
+    fn checkpoint_backed_turn_is_never_trimmed_by_the_replay_budget() {
+        // 6 MiB of inline image in the current turn: far past the replay
+        // budget, yet a checkpoint-backed request must pass through intact.
+        // Trimming it would desync the images from the conversation state
+        // Cursor already holds, forcing the very full replay we are avoiding.
+        let huge = "A".repeat(6 * 1024 * 1024);
+        let body: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-fable-5",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "look at this"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": huge
+                    }}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let (images, _) = live_request_image_sets(&body, true);
+        assert_eq!(
+            images.len(),
+            1,
+            "the current turn's attachment is sent whole on the incremental path"
+        );
+        assert_eq!(images[0].data.len(), 6 * 1024 * 1024);
+    }
+
+    #[test]
+    fn replay_path_sheds_old_screenshots_to_stay_admissible() {
+        // Three 1.5 MiB screenshots across history (4.5 MiB total) is what made
+        // Cursor answer 502 `gzip payload exceeds limit`; without a checkpoint
+        // the replay must come back under the 2 MiB budget.
+        let shot = |tag: &str| -> serde_json::Value {
+            serde_json::json!({"type": "image", "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": tag.repeat(1536 * 1024)
+            }})
+        };
+        let body: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-fable-5",
+            "messages": [
+                {"role": "user", "content": [shot("a")]},
+                {"role": "assistant", "content": "noted"},
+                {"role": "user", "content": [shot("b")]},
+                {"role": "assistant", "content": "noted"},
+                {"role": "user", "content": [{"type": "text", "text": "now answer"}, shot("c")]}
+            ]
+        }))
+        .unwrap();
+        let (images, _) = live_request_image_sets(&body, false);
+        let bytes: usize = images.iter().map(|image| image.data.len()).sum();
+        assert!(
+            bytes <= request::max_replay_image_bytes(),
+            "replay must fit the budget, got {bytes} bytes"
+        );
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| image.data.chars().next())
+                .collect::<Vec<_>>(),
+            vec![Some('c')],
+            "the in-flight screenshot stays, the two older ones are shed"
+        );
     }
 
     #[test]

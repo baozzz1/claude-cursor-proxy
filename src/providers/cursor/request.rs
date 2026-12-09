@@ -1796,6 +1796,81 @@ fn tools_dump_preface(req: &MessagesRequest, mcp_catalog: bool) -> String {
     }
 }
 
+/// Upper bound on the inline image bytes one full-history replay may carry.
+///
+/// Cursor answers an oversized run with `502 gzip decompress: gzip payload
+/// exceeds limit`. A rejected run never produces a checkpoint, so the next
+/// attempt replays the very same history and fails the same way — the session
+/// cannot make progress on its own. Capping the replay keeps the request
+/// admissible so a checkpoint can form; from the next turn on only the current
+/// turn's images are sent anyway.
+const DEFAULT_MAX_REPLAY_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Byte budget for replayed history images (`CCP_CURSOR_MAX_REPLAY_IMAGE_BYTES`).
+pub(crate) fn max_replay_image_bytes() -> usize {
+    max_replay_image_bytes_from(
+        std::env::var("CCP_CURSOR_MAX_REPLAY_IMAGE_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn max_replay_image_bytes_from(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_REPLAY_IMAGE_BYTES)
+}
+
+/// Drop the oldest replayed images until the set fits `budget`.
+///
+/// `images` is in Anthropic history order, so the current turn's attachments
+/// sit at the tail. Those are never dropped: this request is about them, and
+/// silently sending it without them would answer the wrong question. Only
+/// older screenshots — already described in the text history — are shed, newest
+/// first. Returns the kept set plus how many images and bytes were dropped.
+pub(crate) fn cap_replay_image_bytes(
+    mut images: Vec<CursorSelectedImage>,
+    must_keep_tail: usize,
+    budget: usize,
+) -> (Vec<CursorSelectedImage>, usize, usize) {
+    let total: usize = images.iter().map(|image| image.data.len()).sum();
+    if total <= budget {
+        return (images, 0, 0);
+    }
+
+    let must_keep_tail = must_keep_tail.min(images.len());
+    let droppable = images.len() - must_keep_tail;
+    let mut kept_bytes: usize = images[droppable..]
+        .iter()
+        .map(|image| image.data.len())
+        .sum();
+
+    // Walk the droppable prefix newest-first, keeping what still fits.
+    let mut keep_from = droppable;
+    for index in (0..droppable).rev() {
+        let size = images[index].data.len();
+        if kept_bytes + size > budget {
+            break;
+        }
+        kept_bytes += size;
+        keep_from = index;
+    }
+
+    // Never hand back an empty replay. A reset retry whose only screenshot was
+    // shed would answer about an image it can no longer see — the exact silent
+    // data loss the full-history replay exists to prevent. The newest image
+    // rides along even when it alone busts the budget: an oversized single
+    // attachment is the upstream's call, not a reason to drop it here.
+    if keep_from == images.len() && !images.is_empty() {
+        keep_from = images.len() - 1;
+        kept_bytes = images[keep_from].data.len();
+    }
+
+    let dropped_count = keep_from;
+    let dropped_bytes = total - kept_bytes;
+    (images.split_off(keep_from), dropped_count, dropped_bytes)
+}
+
 /// Extract selected images from the request, mimicking `cursorSelectedImages`.
 ///
 /// Only base64 source images with non-empty data are included. URL images are
@@ -4196,6 +4271,93 @@ mod tests {
         assert!(
             cursor_selected_images_for_continuation(&req, true).is_empty(),
             "checkpoint-backed turns must keep history images out of selected_context"
+        );
+    }
+
+    fn replay_image(data: &str) -> CursorSelectedImage {
+        CursorSelectedImage {
+            data: data.to_string(),
+            uuid: "uuid".to_string(),
+            path: String::new(),
+            mime_type: "image/png".to_string(),
+        }
+    }
+
+    #[test]
+    fn replay_cap_keeps_everything_inside_budget() {
+        let images = vec![replay_image("aaa"), replay_image("bbb")];
+        let (kept, dropped, dropped_bytes) = cap_replay_image_bytes(images, 1, 64);
+        assert_eq!(
+            kept.iter().map(|i| i.data.as_str()).collect::<Vec<_>>(),
+            vec!["aaa", "bbb"]
+        );
+        assert_eq!((dropped, dropped_bytes), (0, 0));
+    }
+
+    #[test]
+    fn replay_cap_sheds_oldest_images_first() {
+        let images = vec![
+            replay_image(&"o".repeat(10)),
+            replay_image(&"m".repeat(10)),
+            replay_image(&"n".repeat(10)),
+        ];
+        // Budget fits the current turn (10) plus exactly one older image.
+        let (kept, dropped, dropped_bytes) = cap_replay_image_bytes(images, 1, 25);
+        assert_eq!(
+            kept.iter().map(|i| i.data.len()).collect::<Vec<_>>(),
+            vec![10, 10],
+            "the newest droppable image survives, the oldest is shed"
+        );
+        assert_eq!(kept[0].data.chars().next(), Some('m'));
+        assert_eq!((dropped, dropped_bytes), (1, 10));
+    }
+
+    #[test]
+    fn replay_cap_never_drops_the_current_turn() {
+        let images = vec![replay_image(&"o".repeat(50)), replay_image(&"c".repeat(50))];
+        let (kept, dropped, dropped_bytes) = cap_replay_image_bytes(images, 1, 1);
+        assert_eq!(
+            kept.iter()
+                .map(|i| i.data.chars().next())
+                .collect::<Vec<_>>(),
+            vec![Some('c')],
+            "the in-flight attachment outranks the byte budget"
+        );
+        assert_eq!((dropped, dropped_bytes), (1, 50));
+    }
+
+    #[test]
+    fn replay_cap_keeps_newest_image_even_when_it_busts_the_budget() {
+        // A reset retry carries the screenshot in history, not in the current
+        // turn (must_keep_tail = 0). Shedding it would lose the attachment the
+        // retry is about.
+        let images = vec![replay_image(&"o".repeat(40)), replay_image(&"n".repeat(40))];
+        let (kept, dropped, dropped_bytes) = cap_replay_image_bytes(images, 0, 10);
+        assert_eq!(
+            kept.iter()
+                .map(|i| i.data.chars().next())
+                .collect::<Vec<_>>(),
+            vec![Some('n')],
+            "the newest history image survives an impossible budget"
+        );
+        assert_eq!((dropped, dropped_bytes), (1, 40));
+    }
+
+    #[test]
+    fn replay_budget_reads_env_override() {
+        assert_eq!(
+            max_replay_image_bytes_from(None),
+            DEFAULT_MAX_REPLAY_IMAGE_BYTES
+        );
+        assert_eq!(max_replay_image_bytes_from(Some(" 4096 ")), 4096);
+        assert_eq!(
+            max_replay_image_bytes_from(Some("0")),
+            DEFAULT_MAX_REPLAY_IMAGE_BYTES,
+            "a zero budget would strip every image; fall back to the default"
+        );
+        assert_eq!(
+            max_replay_image_bytes_from(Some("nonsense")),
+            DEFAULT_MAX_REPLAY_IMAGE_BYTES
         );
     }
 
