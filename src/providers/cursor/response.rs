@@ -411,6 +411,7 @@ pub struct AnthropicJsonAcc {
     cache_read: u64,
     cache_write: u64,
     estimated_input: u64,
+    seed_cache_read: u64,
     cumulative_turn_usage: bool,
 }
 
@@ -436,8 +437,14 @@ impl AnthropicJsonAcc {
             cache_read: 0,
             cache_write: 0,
             estimated_input,
+            seed_cache_read: 0,
             cumulative_turn_usage: false,
         }
+    }
+
+    pub fn with_seed_cache_read(mut self, cache_read: u64) -> Self {
+        self.seed_cache_read = cache_read;
+        self
     }
 
     pub fn with_cumulative_turn_usage(mut self, cumulative: bool) -> Self {
@@ -530,13 +537,19 @@ impl AnthropicJsonAcc {
     }
 
     pub fn usage_pair(&self) -> (u64, u64) {
-        let (input, output, _, _) = self.normalized_usage();
-        (input, output)
+        let (input, output, cache_read, cache_write) = self.normalized_usage();
+        (
+            input.saturating_add(cache_read).saturating_add(cache_write),
+            output,
+        )
     }
 
     fn normalized_usage(&self) -> (u64, u64, u64, u64) {
         if self.input_tokens == 0 && self.cache_read == 0 && self.cache_write == 0 {
-            return (self.estimated_input.max(1), self.output_tokens, 0, 0);
+            let total = self.estimated_input.max(1);
+            let cached = self.seed_cache_read.min(total.saturating_sub(1));
+            let uncached = total.saturating_sub(cached).max(1);
+            return (uncached, self.output_tokens, cached, 0);
         }
         crate::providers::cursor::sse::normalize_cursor_usage_for_anthropic_with_estimate(
             self.input_tokens,
@@ -1025,6 +1038,50 @@ pub fn estimate_prompt_text_tokens(custom_system_prompt: Option<&str>, user_text
         .saturating_add(3)
         / 4)
     .max(1) as u64
+}
+
+/// Provisional `(uncached_input, cache_read)` split for `message_start` and
+/// intermediate `tool_use` pauses before authoritative `TurnEnded` usage arrives.
+///
+/// The sum always equals `total_estimated` so downstream context meters (`Ctx`)
+/// and auto-compaction thresholds stay unchanged, while continuation turns avoid
+/// attributing the entire cached prefix to uncached `input_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvisionalInputEstimate {
+    pub uncached_input: u64,
+    pub cache_read: u64,
+}
+
+impl ProvisionalInputEstimate {
+    pub fn uncached(total: u64) -> Self {
+        Self {
+            uncached_input: total,
+            cache_read: 0,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.uncached_input.saturating_add(self.cache_read)
+    }
+}
+
+pub fn estimate_provisional_input_split(
+    req: &MessagesRequest,
+    total_estimated: u64,
+    compaction_mode: bool,
+) -> ProvisionalInputEstimate {
+    if compaction_mode || total_estimated <= 1 {
+        return ProvisionalInputEstimate::uncached(total_estimated);
+    }
+    let Some(suffix_tokens) = super::request::estimate_continuation_suffix_tokens(req) else {
+        return ProvisionalInputEstimate::uncached(total_estimated);
+    };
+    let uncached = suffix_tokens.clamp(1, total_estimated);
+    let cache_read = total_estimated.saturating_sub(uncached);
+    ProvisionalInputEstimate {
+        uncached_input: uncached,
+        cache_read,
+    }
 }
 
 #[cfg(test)]
@@ -1961,6 +2018,112 @@ mod tests {
         assert!(
             tokens < (raw_chars / 4) as u64 / 10,
             "MCP schema should not be counted as raw prompt text: raw={raw_chars}, estimate={tokens}"
+        );
+    }
+
+    #[test]
+    fn estimate_provisional_input_split_keeps_first_turn_and_compaction_uncached() {
+        let single_turn = MessagesRequest {
+            model: Some("gemini-4-neon-high".into()),
+            messages: vec![crate::anthropic::schema::Message {
+                role: "user".into(),
+                content: serde_json::json!("a".repeat(40_000)),
+            }],
+            max_tokens: Some(16),
+            stream: true,
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            estimate_provisional_input_split(&single_turn, 10_000, false),
+            ProvisionalInputEstimate::uncached(10_000)
+        );
+
+        let multi_turn = MessagesRequest {
+            model: Some("gemini-4-neon-high".into()),
+            messages: vec![
+                crate::anthropic::schema::Message {
+                    role: "user".into(),
+                    content: serde_json::json!("h".repeat(400_000)),
+                },
+                crate::anthropic::schema::Message {
+                    role: "assistant".into(),
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "a.rs"}}
+                    ]),
+                },
+                crate::anthropic::schema::Message {
+                    role: "user".into(),
+                    content: serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "tu_1", "content": "x".repeat(4_000)}
+                    ]),
+                },
+            ],
+            max_tokens: Some(16),
+            stream: true,
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(
+            estimate_provisional_input_split(&multi_turn, 100_000, true),
+            ProvisionalInputEstimate::uncached(100_000),
+            "compaction runs on an isolated lane and must remain uncached"
+        );
+    }
+
+    #[test]
+    fn estimate_provisional_input_split_places_shared_prefix_in_cache_read() {
+        let multi_turn = MessagesRequest {
+            model: Some("gemini-4-neon-high".into()),
+            messages: vec![
+                crate::anthropic::schema::Message {
+                    role: "user".into(),
+                    content: serde_json::json!("h".repeat(400_000)),
+                },
+                crate::anthropic::schema::Message {
+                    role: "assistant".into(),
+                    content: serde_json::json!([
+                        {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "a.rs"}}
+                    ]),
+                },
+                crate::anthropic::schema::Message {
+                    role: "user".into(),
+                    content: serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "tu_1", "content": "x".repeat(4_000)}
+                    ]),
+                },
+            ],
+            max_tokens: Some(16),
+            stream: true,
+            extra: serde_json::Map::new(),
+        };
+        let split = estimate_provisional_input_split(&multi_turn, 100_000, false);
+        assert_eq!(
+            split.total(),
+            100_000,
+            "context meter total must stay unchanged"
+        );
+        assert!(
+            split.cache_read > 95_000 && split.uncached_input < 5_000,
+            "shared prefix should land in cache_read, got {split:?}"
+        );
+    }
+
+    #[test]
+    fn anthropic_json_acc_preserves_seed_cache_read_without_turn_ended() {
+        let mut acc = AnthropicJsonAcc::new(100_000).with_seed_cache_read(98_500);
+        acc.push_native_tool(
+            "tu_1".into(),
+            "Read".into(),
+            serde_json::json!({"path": "a.rs"}),
+        );
+        let json = acc.into_message_json("msg_tool", "gemini-4-neon-high");
+        assert_eq!(json["usage"]["input_tokens"].as_u64(), Some(1_500));
+        assert_eq!(
+            json["usage"]["cache_read_input_tokens"].as_u64(),
+            Some(98_500)
+        );
+        assert_eq!(
+            json["usage"]["cache_creation_input_tokens"].as_u64(),
+            Some(0)
         );
     }
 }

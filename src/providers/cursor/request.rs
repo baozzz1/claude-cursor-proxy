@@ -2008,6 +2008,25 @@ fn render_message_content(message: &crate::anthropic::schema::Message) -> Option
     }
 }
 
+/// Estimate token count of the newly appended conversation suffix since the
+/// previous request (the last assistant turn and any trailing user/tool_result
+/// turns). Returns `None` for single-turn requests with no prior assistant turn.
+pub(crate) fn estimate_continuation_suffix_tokens(
+    req: &crate::anthropic::schema::MessagesRequest,
+) -> Option<u64> {
+    let last_asst_idx = req
+        .messages
+        .iter()
+        .rposition(|msg| msg.role == "assistant")?;
+    let mut suffix_bytes = 0usize;
+    for msg in &req.messages[last_asst_idx..] {
+        if let Some(rendered) = render_message_content(msg) {
+            suffix_bytes = suffix_bytes.saturating_add(rendered.len());
+        }
+    }
+    Some((suffix_bytes.saturating_add(3) / 4).max(1) as u64)
+}
+
 fn render_block(block: &serde_json::Value) -> Option<String> {
     let block_type = block.get("type").and_then(|t| t.as_str())?;
     match block_type {

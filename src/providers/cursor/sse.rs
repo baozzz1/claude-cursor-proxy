@@ -988,15 +988,25 @@ impl<'a> CursorSseFramer<'a> {
     /// Seed a provisional input estimate (e.g. from prompt length) until Cursor
     /// `turn_ended` supplies authoritative usage. Does not overwrite a real snapshot.
     pub fn seed_estimated_input_tokens(&mut self, tokens: u64) {
-        if self.state.finalized || tokens == 0 {
+        self.seed_estimated_input_tokens_with_cache(tokens, 0);
+    }
+
+    /// Seed a provisional `(uncached_input, cache_read)` estimate whose sum is
+    /// the full prompt context size. Preserves Claude Code's `Ctx` meter while
+    /// avoiding 0%-cache-hit reporting on intermediate BiDi `tool_use` pauses.
+    pub fn seed_estimated_input_tokens_with_cache(&mut self, uncached_input: u64, cache_read: u64) {
+        let total = uncached_input.saturating_add(cache_read);
+        if self.state.finalized || total == 0 {
             return;
         }
-        self.state.estimated_input_tokens = tokens;
+        self.state.estimated_input_tokens = total;
         if self.state.usage_input_tokens == 0
             && self.state.usage_cache_read_tokens == 0
             && self.state.usage_cache_write_tokens == 0
         {
-            self.state.usage_input_tokens = tokens;
+            let cached = cache_read.min(total.saturating_sub(1));
+            self.state.usage_input_tokens = total.saturating_sub(cached).max(1);
+            self.state.usage_cache_read_tokens = cached;
         }
     }
 
@@ -1273,6 +1283,12 @@ impl CursorSseEncoder {
         self.with_framer(|framer| framer.seed_estimated_input_tokens(tokens));
     }
 
+    pub fn seed_estimated_input_tokens_with_cache(&mut self, uncached_input: u64, cache_read: u64) {
+        self.with_framer(|framer| {
+            framer.seed_estimated_input_tokens_with_cache(uncached_input, cache_read);
+        });
+    }
+
     pub fn set_cumulative_turn_usage(&mut self, cumulative: bool) {
         self.with_framer(|framer| framer.set_cumulative_turn_usage(cumulative));
     }
@@ -1280,7 +1296,10 @@ impl CursorSseEncoder {
     /// Snapshot of the best-known Anthropic usage for TUI/monitor updates.
     pub fn current_usage(&self) -> (u64, u64) {
         (
-            self.state.usage_input_tokens,
+            self.state
+                .usage_input_tokens
+                .saturating_add(self.state.usage_cache_read_tokens)
+                .saturating_add(self.state.usage_cache_write_tokens),
             self.state
                 .usage_output_tokens
                 .max(self.state.usage_output_estimate),
@@ -1476,6 +1495,74 @@ mod tests {
             ),
             (20_000, 500, 40_000, 0)
         );
+    }
+
+    #[test]
+    fn provisional_cache_seed_preserves_context_total_on_tool_pause_and_bounds_turn_ended() {
+        // Intermediate tool_use pause without TurnEnded: split uncached vs cache_read.
+        let mut tool_encoder = CursorSseEncoder::new("msg_tool_pause", "gemini-4-neon-high");
+        tool_encoder.seed_estimated_input_tokens_with_cache(1_500, 98_500);
+        assert_eq!(
+            tool_encoder.current_usage(),
+            (100_000, 0),
+            "monitor In should keep full prompt context"
+        );
+        tool_encoder.emit_tool_pause("tu_1", "Read", r#"{"path":"a.rs"}"#);
+        let events = parse_sse_events(&String::from_utf8_lossy(&tool_encoder.take_bytes()));
+        let start = events
+            .iter()
+            .find(|(name, _)| *name == "message_start")
+            .map(|(_, data)| data)
+            .expect("message_start");
+        assert_eq!(
+            start["message"]["usage"]["input_tokens"].as_u64(),
+            Some(1_500)
+        );
+        assert_eq!(
+            start["message"]["usage"]["cache_read_input_tokens"].as_u64(),
+            Some(98_500)
+        );
+        let delta = events
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "message_delta")
+            .map(|(_, data)| data)
+            .expect("message_delta");
+        assert_eq!(delta["delta"]["stop_reason"].as_str(), Some("tool_use"));
+        assert_eq!(delta["usage"]["input_tokens"].as_u64(), Some(1_500));
+        assert_eq!(
+            delta["usage"]["cache_read_input_tokens"].as_u64(),
+            Some(98_500)
+        );
+
+        // Final end_turn with cumulative TurnEnded: still bounded by full 100k context.
+        let mut end_encoder = CursorSseEncoder::new("msg_end_turn", "gemini-4-neon-high");
+        end_encoder.seed_estimated_input_tokens_with_cache(1_500, 98_500);
+        end_encoder.set_cumulative_turn_usage(true);
+        end_encoder.push_event(&CursorStreamEvent::TextDelta {
+            text: "done".to_string(),
+        });
+        end_encoder.push_event(&CursorStreamEvent::Usage {
+            input_tokens: 100_000,
+            output_tokens: 1_200,
+            cache_read_tokens: 900_000,
+            cache_write_tokens: 0,
+        });
+        end_encoder.push_event(&CursorStreamEvent::End);
+        let end_events = parse_sse_events(&String::from_utf8_lossy(&end_encoder.take_bytes()));
+        let end_delta = end_events
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "message_delta")
+            .map(|(_, data)| data)
+            .expect("end message_delta");
+        let inp = end_delta["usage"]["input_tokens"].as_u64().unwrap();
+        let cr = end_delta["usage"]["cache_read_input_tokens"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(inp + cr, 100_000);
+        assert_eq!(inp, 10_000);
+        assert_eq!(cr, 90_000);
     }
 
     #[test]

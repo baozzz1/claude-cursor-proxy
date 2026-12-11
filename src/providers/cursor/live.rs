@@ -65,7 +65,8 @@ use super::request::{
     preferred_text_editor_name, strip_mcp_provider_prefix,
 };
 use super::response::{
-    CursorEosFilter, CursorStreamEvent, FilteredCursorText, normalize_cursor_text_delta,
+    CursorEosFilter, CursorStreamEvent, FilteredCursorText, ProvisionalInputEstimate,
+    normalize_cursor_text_delta,
 };
 use super::sse::{
     CursorSseEncoder, EVENT_ERROR, EVENT_MESSAGE_DELTA, EVENT_PING, format_sse_event_bytes,
@@ -595,6 +596,12 @@ struct SegmentReplayLog {
     events: Vec<LiveRunEvent>,
     bytes: usize,
     overflowed: bool,
+    /// Output tokens explicitly reported via `OutputTokenDelta` in the current segment.
+    segment_output_tokens: u64,
+    /// Approximate output tokens (`len / 4`) from streamed text/thinking in the current segment.
+    segment_output_estimate: u64,
+    /// Cumulative output tokens already attributed to earlier segments of this BiDi run.
+    prior_segments_output_tokens: u64,
 }
 
 /// Cap on retained segment bytes. Beyond this the log is dropped and attach
@@ -612,6 +619,19 @@ const LIVE_ATTACH_ORPHAN_MAX_AGE: Duration = Duration::from_secs(240);
 
 impl SegmentReplayLog {
     fn record(&mut self, event: &LiveRunEvent) {
+        match event {
+            LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta { tokens }) => {
+                self.segment_output_tokens = self.segment_output_tokens.saturating_add(*tokens);
+            }
+            LiveRunEvent::Cursor(
+                CursorStreamEvent::TextDelta { text } | CursorStreamEvent::ThinkingDelta { text },
+            ) => {
+                self.segment_output_estimate = self
+                    .segment_output_estimate
+                    .saturating_add((text.len() / 4) as u64);
+            }
+            _ => {}
+        }
         if self.overflowed {
             return;
         }
@@ -624,10 +644,34 @@ impl SegmentReplayLog {
         self.events.push(event.clone());
     }
 
-    fn reset(&mut self) {
+    fn current_segment_output_tokens(&self) -> u64 {
+        self.segment_output_tokens.max(self.segment_output_estimate)
+    }
+
+    /// Fold the completed segment's emitted output tokens into the run-wide
+    /// running total before clearing the per-segment replay buffer for the next
+    /// resumed tool-continuation segment.
+    fn begin_next_segment(&mut self) {
+        self.prior_segments_output_tokens = self
+            .prior_segments_output_tokens
+            .saturating_add(self.current_segment_output_tokens());
         self.events.clear();
         self.bytes = 0;
         self.overflowed = false;
+        self.segment_output_tokens = 0;
+        self.segment_output_estimate = 0;
+    }
+
+    /// Subtract output tokens already emitted on earlier paused tool segments
+    /// from Cursor's cumulative BiDi `TurnEnded` output total so the final
+    /// `end_turn` message does not double-count earlier steps.
+    fn adjust_turn_ended_output_tokens(&self, cumulative_output: u64) -> u64 {
+        if self.prior_segments_output_tokens == 0 {
+            return cumulative_output;
+        }
+        cumulative_output
+            .saturating_sub(self.prior_segments_output_tokens)
+            .max(self.current_segment_output_tokens())
     }
 
     /// The recorded segment reached the Anthropic terminal `End`, i.e. it is a
@@ -10008,7 +10052,7 @@ async fn drive_live_run(
                             continue;
                         }
                         sink = Some(next_sink);
-                        segment_replay.reset();
+                        segment_replay.begin_next_segment();
                         generation_budget.begin_next_segment(hard);
                         segment_count += 1;
                         reconnect.recovery.rebase_probation(Instant::now());
@@ -12320,19 +12364,25 @@ async fn process_interaction_update(
         {
             return false;
         }
+        // Fable thinking often lands in reasoning_tokens while
+        // output_tokens stays 0 — Claude Code's Out meter needs both.
+        // In a resumed multi-step BiDi run, TurnEnded aggregates output across
+        // every paused tool segment; subtract prior segments so end_turn does
+        // not double-count output already logged on earlier tool_use messages.
+        let raw_output_tokens = turn
+            .output_tokens
+            .unwrap_or(0)
+            .saturating_add(turn.reasoning_tokens.unwrap_or(0));
+        let output_tokens = replay
+            .adjust_turn_ended_output_tokens(raw_output_tokens)
+            .max(if *saw_text { 1 } else { 0 });
         if !emit_cursor_or_defer(
             sink,
             deferred,
             replay,
             CursorStreamEvent::Usage {
                 input_tokens: turn.input_tokens.unwrap_or(0),
-                // Fable thinking often lands in reasoning_tokens while
-                // output_tokens stays 0 — Claude Code's Out meter needs both.
-                output_tokens: turn
-                    .output_tokens
-                    .unwrap_or(0)
-                    .saturating_add(turn.reasoning_tokens.unwrap_or(0))
-                    .max(if *saw_text { 1 } else { 0 }),
+                output_tokens,
                 cache_read_tokens: turn.cache_read_tokens.unwrap_or(0),
                 cache_write_tokens: turn.cache_write_tokens.unwrap_or(0),
             },
@@ -14543,6 +14593,26 @@ pub fn live_sse_response_with_cumulative_usage(
     compaction_mode: bool,
     cumulative_turn_usage: bool,
 ) -> Response {
+    live_sse_response_with_usage_seed(
+        events,
+        message_id,
+        model,
+        ProvisionalInputEstimate::uncached(estimated_input_tokens),
+        monitor,
+        compaction_mode,
+        cumulative_turn_usage,
+    )
+}
+
+pub fn live_sse_response_with_usage_seed(
+    events: mpsc::Receiver<LiveEventResult>,
+    message_id: String,
+    model: String,
+    provisional_input: ProvisionalInputEstimate,
+    monitor: Option<(crate::monitor::MonitorHandle, String)>,
+    compaction_mode: bool,
+    cumulative_turn_usage: bool,
+) -> Response {
     struct State {
         events: mpsc::Receiver<LiveEventResult>,
         encoder: CursorSseEncoder,
@@ -14564,7 +14634,10 @@ pub fn live_sse_response_with_cumulative_usage(
     } else {
         CursorSseEncoder::new(message_id, model)
     };
-    encoder.seed_estimated_input_tokens(estimated_input_tokens);
+    encoder.seed_estimated_input_tokens_with_cache(
+        provisional_input.uncached_input,
+        provisional_input.cache_read,
+    );
     encoder.set_cumulative_turn_usage(cumulative_turn_usage);
     if let Some((ref handle, ref req_id)) = monitor {
         let (input_tokens, output_tokens) = encoder.current_usage();
@@ -28212,6 +28285,37 @@ mod tests {
             Some("idle timeout")
         );
         assert!(LiveRunRegistry::get(&session).is_none());
+    }
+
+    #[test]
+    fn segment_replay_deduplicates_cumulative_turn_ended_output_across_tool_pauses() {
+        let mut replay = SegmentReplayLog::default();
+        // Single-segment run: raw TurnEnded output is preserved untouched.
+        replay.record(&LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta {
+            tokens: 400,
+        }));
+        assert_eq!(replay.adjust_turn_ended_output_tokens(1_200), 1_200);
+
+        // First tool pause finishes with 400 output tokens -> next segment begins.
+        replay.begin_next_segment();
+        // Second tool pause has no token_delta, only 2000 bytes of thinking (~500 est).
+        replay.record(&LiveRunEvent::Cursor(CursorStreamEvent::ThinkingDelta {
+            text: "t".repeat(2_000),
+        }));
+        replay.begin_next_segment();
+
+        // Final segment emits 250 tokens; TurnEnded reports cumulative 1_250 across all 3 segments.
+        replay.record(&LiveRunEvent::Cursor(CursorStreamEvent::OutputTokenDelta {
+            tokens: 250,
+        }));
+        assert_eq!(
+            replay.adjust_turn_ended_output_tokens(1_250),
+            350,
+            "1_250 cumulative minus (400 + 500) prior segments = 350"
+        );
+
+        // If prior estimates exceed TurnEnded cumulative total, floor at final segment's own output.
+        assert_eq!(replay.adjust_turn_ended_output_tokens(800), 250);
     }
 
     #[tokio::test]

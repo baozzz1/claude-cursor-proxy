@@ -75,8 +75,8 @@ use crate::providers::cursor::live::{
     live_error_is_same_request_retryable, live_error_is_upstream_already_active,
     live_error_needs_checkpoint_continue, live_pending_must_supersede,
     live_probe_error_blocks_new_run, live_request_fingerprint, live_resume_error_is_dead_driver,
-    live_run_key_for, live_sse_response, live_sse_response_with_cumulative_usage,
-    live_start_error_seals_tombstone, local_overload_retry_after, same_request_retry_wait_ms,
+    live_run_key_for, live_sse_response_with_usage_seed, live_start_error_seals_tombstone,
+    local_overload_retry_after, same_request_retry_wait_ms,
 };
 use crate::providers::cursor::model::{
     anthropic_wire_model, resolve_cursor_model, resolve_sand_model_id,
@@ -89,9 +89,11 @@ use crate::providers::cursor::request::{
     request_has_client_only_tool_results,
 };
 use crate::providers::cursor::response::{
-    AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent, decode_cursor_upstream_compaction,
-    decode_cursor_upstream_with_allowed, decode_upstream_response_with_allowed,
-    estimate_prompt_text_tokens, estimate_rendered_prompt_tokens, estimate_request_input_tokens,
+    AnthropicJsonAcc, CursorDecodeError, CursorStreamEvent, ProvisionalInputEstimate,
+    decode_cursor_upstream_compaction, decode_cursor_upstream_with_allowed,
+    decode_upstream_response_with_allowed, estimate_prompt_text_tokens,
+    estimate_provisional_input_split, estimate_rendered_prompt_tokens,
+    estimate_request_input_tokens,
 };
 use crate::providers::cursor::sand_inference::{
     SandInferenceClient, SandInferenceMessage, SandInferenceRequest, SandTransportStream,
@@ -1651,16 +1653,16 @@ fn live_sse_recording_usage(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    provisional_input: ProvisionalInputEstimate,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
     cumulative_turn_usage: bool,
 ) -> Response {
-    live_sse_response_with_cumulative_usage(
+    live_sse_response_with_usage_seed(
         tap_session_usage(session_id.to_string(), events),
         message_id,
         wire_model,
-        estimated_input,
+        provisional_input,
         monitor,
         compaction_mode,
         cumulative_turn_usage,
@@ -1796,7 +1798,12 @@ async fn sand_deferred_stream_response(
         CursorSseEncoder::new(message_id.clone(), wire_model.clone())
     };
     let estimated_input = estimate_request_input_tokens(body);
-    initial_encoder.seed_estimated_input_tokens(estimated_input);
+    let provisional_input =
+        estimate_provisional_input_split(body, estimated_input, compaction_mode);
+    initial_encoder.seed_estimated_input_tokens_with_cache(
+        provisional_input.uncached_input,
+        provisional_input.cache_read,
+    );
     initial_encoder.begin();
     let initial = Bytes::from(initial_encoder.take_bytes());
     if let Some(monitor) = ctx.monitor.as_ref() {
@@ -2511,15 +2518,18 @@ async fn sand_direct_response_inner(
         } else {
             rx
         };
-        return live_sse_response(
+        let provisional_input =
+            estimate_provisional_input_split(body, estimated_input, compaction_mode);
+        return live_sse_response_with_usage_seed(
             events,
             message_id,
             wire_model,
-            estimated_input,
+            provisional_input,
             ctx.monitor
                 .clone()
                 .map(|monitor| (monitor, ctx.req_id.clone())),
             compaction_mode,
+            false,
         );
     }
 
@@ -2540,17 +2550,20 @@ async fn sand_direct_response_inner(
         .await;
     }
 
-    match collect_live_events_to_json(
+    let provisional_input =
+        estimate_provisional_input_split(body, estimated_input, compaction_mode);
+    match collect_live_events_to_json_with_usage_seed(
         rx,
         &message_id,
         &wire_model,
-        estimated_input,
+        provisional_input,
         compaction_mode,
+        false,
     )
     .await
     {
         Ok(json) => {
-            let input_tokens = json.pointer("/usage/input_tokens").and_then(|v| v.as_u64());
+            let input_tokens = total_prompt_tokens_from_anthropic_json(&json);
             remember_input_tokens(ctx.session_id.as_deref(), input_tokens);
             if let Some(monitor) = ctx.monitor.as_ref() {
                 monitor.usage_updated(
@@ -2657,15 +2670,18 @@ async fn sand_operation_subscription_response(
         } else {
             rx
         };
-        return live_sse_response(
+        let provisional_input =
+            estimate_provisional_input_split(body, estimated_input, compaction_mode);
+        return live_sse_response_with_usage_seed(
             events,
             message_id,
             wire_model,
-            estimated_input,
+            provisional_input,
             ctx.monitor
                 .clone()
                 .map(|monitor| (monitor, ctx.req_id.clone())),
             compaction_mode,
+            false,
         );
     }
     if use_tool_bridge {
@@ -2684,12 +2700,15 @@ async fn sand_operation_subscription_response(
         )
         .await;
     }
-    match collect_live_events_to_json(
+    let provisional_input =
+        estimate_provisional_input_split(body, estimated_input, compaction_mode);
+    match collect_live_events_to_json_with_usage_seed(
         rx,
         &message_id,
         &wire_model,
-        estimated_input,
+        provisional_input,
         compaction_mode,
+        false,
     )
     .await
     {
@@ -3995,7 +4014,7 @@ async fn sand_tool_bridge_stream_response(
     session_key: String,
     message_id: String,
     wire_model: String,
-    _body: &MessagesRequest,
+    body: &MessagesRequest,
     allowed: Option<BTreeSet<String>>,
     estimated_input: u64,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
@@ -4016,7 +4035,11 @@ async fn sand_tool_bridge_stream_response(
     }
 
     let mut initial_encoder = CursorSseEncoder::new(message_id.clone(), wire_model.clone());
-    initial_encoder.seed_estimated_input_tokens(estimated_input);
+    let provisional_input = estimate_provisional_input_split(body, estimated_input, false);
+    initial_encoder.seed_estimated_input_tokens_with_cache(
+        provisional_input.uncached_input,
+        provisional_input.cache_read,
+    );
     initial_encoder.begin();
     let initial = Bytes::from(initial_encoder.take_bytes());
     if let Some((ref handle, ref req_id)) = monitor {
@@ -7105,7 +7128,7 @@ fn spawn_streaming_live_sse(
     client_type: String,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    provisional_input: ProvisionalInputEstimate,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
 ) -> Response {
     let sid_for_sse = sid.clone();
@@ -7152,7 +7175,7 @@ fn spawn_streaming_live_sse(
         rx,
         message_id,
         wire_model,
-        estimated_input,
+        provisional_input,
         monitor,
         compaction_mode,
         false,
@@ -8016,7 +8039,7 @@ async fn live_downstream_response(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    provisional_input: ProvisionalInputEstimate,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
     cumulative_turn_usage: bool,
@@ -8027,7 +8050,7 @@ async fn live_downstream_response(
             events,
             message_id,
             wire_model,
-            estimated_input,
+            provisional_input,
             monitor,
             compaction_mode,
             cumulative_turn_usage,
@@ -8038,7 +8061,7 @@ async fn live_downstream_response(
             events,
             message_id,
             wire_model,
-            estimated_input,
+            provisional_input,
             monitor,
             compaction_mode,
             cumulative_turn_usage,
@@ -8047,6 +8070,7 @@ async fn live_downstream_response(
     }
 }
 
+#[cfg(test)]
 async fn collect_live_events_to_json(
     events: mpsc::Receiver<LiveEventResult>,
     message_id: &str,
@@ -8054,26 +8078,27 @@ async fn collect_live_events_to_json(
     estimated_input: u64,
     compaction_mode: bool,
 ) -> Result<serde_json::Value, String> {
-    collect_live_events_to_json_with_cumulative_usage(
+    collect_live_events_to_json_with_usage_seed(
         events,
         message_id,
         model,
-        estimated_input,
+        ProvisionalInputEstimate::uncached(estimated_input),
         compaction_mode,
         false,
     )
     .await
 }
 
-async fn collect_live_events_to_json_with_cumulative_usage(
+async fn collect_live_events_to_json_with_usage_seed(
     mut events: mpsc::Receiver<LiveEventResult>,
     message_id: &str,
     model: &str,
-    estimated_input: u64,
+    provisional_input: ProvisionalInputEstimate,
     compaction_mode: bool,
     cumulative_turn_usage: bool,
 ) -> Result<serde_json::Value, String> {
-    let mut acc = AnthropicJsonAcc::new_mode(estimated_input, compaction_mode)
+    let mut acc = AnthropicJsonAcc::new_mode(provisional_input.total(), compaction_mode)
+        .with_seed_cache_read(provisional_input.cache_read)
         .with_cumulative_turn_usage(cumulative_turn_usage);
     let mut saw_end = false;
     let mut tool_handoff = false;
@@ -8161,29 +8186,49 @@ fn clean_json_eof_can_synthesize_terminal(saw_text: bool) -> bool {
     saw_text
 }
 
+fn total_prompt_tokens_from_anthropic_json(json: &serde_json::Value) -> Option<u64> {
+    let usage = json.get("usage")?;
+    let input = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total = input
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
+    (total > 0).then_some(total)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn live_json_recording_usage(
     session_id: &str,
     events: mpsc::Receiver<LiveEventResult>,
     message_id: String,
     wire_model: String,
-    estimated_input: u64,
+    provisional_input: ProvisionalInputEstimate,
     monitor: Option<(crate::monitor::MonitorHandle, String)>,
     compaction_mode: bool,
     cumulative_turn_usage: bool,
 ) -> Response {
-    match collect_live_events_to_json_with_cumulative_usage(
+    match collect_live_events_to_json_with_usage_seed(
         tap_session_usage(session_id.to_string(), events),
         &message_id,
         &wire_model,
-        estimated_input,
+        provisional_input,
         compaction_mode,
         cumulative_turn_usage,
     )
     .await
     {
         Ok(json) => {
-            let input_tokens = json.pointer("/usage/input_tokens").and_then(|v| v.as_u64());
+            let input_tokens = total_prompt_tokens_from_anthropic_json(&json);
             remember_input_tokens(Some(session_id), input_tokens);
             if let Some((handle, req_id)) = monitor.as_ref() {
                 handle.usage_updated(
@@ -10102,6 +10147,8 @@ impl Provider for CursorProvider {
             let sid = session_id.expect("a resumed live run requires a session id");
             let identity = live_run_identity_with_account(sid, &ctx, Some(&account_key));
             let estimated_input = estimate_prompt_text_tokens(custom_system, &reset_user_text);
+            let provisional_input =
+                estimate_provisional_input_split(&body, estimated_input, xai_compact);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -10148,7 +10195,7 @@ impl Provider for CursorProvider {
                 events,
                 message_id,
                 wire_model,
-                estimated_input,
+                provisional_input,
                 monitor,
                 xai_compact,
                 has_tool_results,
@@ -10184,6 +10231,8 @@ impl Provider for CursorProvider {
             let allowed = request_allowed_tools.clone();
             let mcp_tools = request_mcp_tools.clone();
             let estimated_input = estimate_prompt_text_tokens(custom_system, &reset_user_text);
+            let provisional_input =
+                estimate_provisional_input_split(&body, estimated_input, xai_compact);
             let monitor = ctx
                 .monitor
                 .clone()
@@ -10228,7 +10277,7 @@ impl Provider for CursorProvider {
                     client_type.clone(),
                     message_id,
                     wire_model,
-                    estimated_input,
+                    provisional_input,
                     monitor,
                 );
             }
@@ -10274,7 +10323,7 @@ impl Provider for CursorProvider {
                         events,
                         message_id,
                         wire_model,
-                        estimated_input,
+                        provisional_input,
                         monitor,
                         xai_compact,
                         false,
